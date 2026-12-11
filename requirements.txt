@@ -1,0 +1,4 @@
+ncclient
+requests
+xmltodict
+python-dotenv
