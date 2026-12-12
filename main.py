@@ -15,11 +15,11 @@ import functools
 import re
 import socket
 
-import xmltodict  # noqa: F401  (used by Step 3 verification, not yet implemented)
+import xmltodict
 from ncclient.operations.rpc import RPCError
 from ncclient.transport.errors import AuthenticationError, SSHError
 
-import netconf_manager  # noqa: F401  (used by the workflow, not yet implemented)
+import netconf_manager
 
 # webex_notifier.py (owned by Remiel) does not exist yet. Import it lazily and
 # guarded inside the Step 5 function, NOT here, so main.py still runs without it:
@@ -178,18 +178,87 @@ def handle_errors(func):
 
 
 # --------------------------------------------------------------------------
-# Workflow (stubs)
+# Running-config capture / parsing / display (read-only)
 # --------------------------------------------------------------------------
+CONFIG_TITLES = ("BEFORE", "AFTER")
+
+
+def capture_config(session):
+    """Return the raw running-config XML (ietf-interfaces) on an open session."""
+    return netconf_manager.get_running_config(session=session)
+
+
+def parse_interfaces(xml_str):
+    """Parse running-config XML into a list of interface dicts (may be empty).
+
+    force_list keeps 'interface' a list even when only one is configured.
+    """
+    doc = xmltodict.parse(xml_str, force_list=("interface",))
+    data = doc.get("rpc-reply", {}).get("data") or {}
+    interfaces = data.get("interfaces") or {}
+    return interfaces.get("interface", [])
+
+
+def print_running_config(title, xml_str):
+    """Print the XML under '=== RUNNING-CONFIG <BEFORE|AFTER> CHANGES ==='."""
+    title = title.strip().upper()
+    if title not in CONFIG_TITLES:
+        raise ValueError(f"title must be one of {CONFIG_TITLES}, got {title!r}")
+
+    print()
+    print(f"=== RUNNING-CONFIG {title} CHANGES ===")
+    for line in xml_str.splitlines():
+        if line.strip():  # drop blank lines minidom sometimes adds
+            print(line)
+
+    names = [iface.get("name", "?") for iface in parse_interfaces(xml_str)]
+    print(f"\n  Interfaces found: {len(names)} -> {', '.join(names) or '(none)'}")
+
+
+# --------------------------------------------------------------------------
+# Workflow
+# --------------------------------------------------------------------------
+def _not_implemented():
+    print("  [not implemented yet]")
+
+
 @handle_errors
 def run_workflow():
-    """Run the full 5-step workflow. (Stub.)"""
-    print("\n  run_workflow(): not implemented yet.")
+    """Run the 5-step workflow over ONE NETCONF session."""
+    with netconf_manager.connect_device() as session:
+        # Step 1: pre-state capture (kept for Step 3 verification)
+        print_step(1, "Show running-config BEFORE changes")
+        before_xml = capture_config(session)
+        print_running_config("BEFORE", before_xml)
+
+        # Step 2: apply the 3 agreed changes (target_iface=TARGET_IFACE)
+        print_step(2, "Apply configuration changes")
+        _not_implemented()
+
+        # Step 3: verify <ok/> and parsed values -> [ PASS ] / [ FAIL ]
+        print_step(3, "Verify changes")
+        _not_implemented()
+
+        # Step 4: post-state capture:
+        #   after_xml = capture_config(session)
+        #   print_running_config("AFTER", after_xml)
+        print_step(4, "Show running-config AFTER changes")
+        _not_implemented()
+
+    # Step 5: Webex notification (guarded webex_notifier import goes here;
+    # runs after the session is closed so a Webex failure can't affect it)
+    print_step(5, "Send Webex notification")
+    _not_implemented()
+
+    return before_xml
 
 
 @handle_errors
 def show_config():
-    """Fetch and display the current running-config. (Stub.)"""
-    print("\n  show_config(): not implemented yet.")
+    """Fetch and display the current running-config over ONE session."""
+    with netconf_manager.connect_device() as session:
+        xml_str = capture_config(session)
+    print_running_config("BEFORE", xml_str)
 
 
 # --------------------------------------------------------------------------
