@@ -14,6 +14,7 @@ SCAFFOLD ONLY: the workflow steps are stubs for now.
 import functools
 import re
 import socket
+from datetime import datetime
 
 import xmltodict
 from ncclient.operations.rpc import RPCError
@@ -34,7 +35,7 @@ import netconf_manager
 # Constants / safe defaults (mirroring netconf_manager.apply_config_changes)
 # --------------------------------------------------------------------------
 TARGET_IFACE = "GigabitEthernet1"  # team decision; passed explicitly
-DEFAULT_DESC_1 = "Updated via L1 SE Automation"
+DEFAULT_DESC_1 = "Updated via L1 SE Automation"  # base text; see default_desc_1()
 DEFAULT_LO99_IP = "10.99.99.1"
 DEFAULT_LO99_MASK = "255.255.255.0"
 DEFAULT_LO100_DESC = "L1 SE Automated Loopback"
@@ -178,13 +179,20 @@ def handle_errors(func):
     def wrapper(*args, **kwargs):
         try:
             return func(*args, **kwargs)
+        except KeyboardInterrupt as e:  # Ctrl+C: no traceback
+            print("\n  [CANCELLED] Interrupted by user.")
+            _print_workflow_note(e)
         except Exception as e:  # never show a raw stack trace
             print(f"\n  [ERROR] {describe_error(e)}")
-            note = getattr(e, "workflow_note", None)
-            if note:
-                print(f"  [ABORTED] {note}")
+            _print_workflow_note(e)
         return None
     return wrapper
+
+
+def _print_workflow_note(e):
+    note = getattr(e, "workflow_note", None)
+    if note:
+        print(f"  [ABORTED] {note}")
 
 
 # --------------------------------------------------------------------------
@@ -228,11 +236,16 @@ def print_running_config(title, xml_str):
 # --------------------------------------------------------------------------
 # Step 2: collect inputs, show plan, confirm, apply
 # --------------------------------------------------------------------------
+def default_desc_1():
+    """Default description: Karl's base text plus a local 'YYYY-MM-DD HH:MM' stamp."""
+    return f"{DEFAULT_DESC_1} {datetime.now().strftime('%Y-%m-%d %H:%M')}"
+
+
 def collect_changes():
     """Prompt for the 4 change inputs and return them as a dict."""
     print("\n  Enter the change values (press Enter to accept the default).")
     return {
-        "desc_1": prompt_nonempty(f"New {TARGET_IFACE} description", DEFAULT_DESC_1),
+        "desc_1": prompt_nonempty(f"New {TARGET_IFACE} description", default_desc_1()),
         "lo99_ip": prompt_ipv4("Loopback99 IPv4 address", DEFAULT_LO99_IP),
         "lo99_mask": prompt_netmask("Loopback99 netmask", DEFAULT_LO99_MASK),
         "lo100_desc": prompt_nonempty("Loopback100 description", DEFAULT_LO100_DESC),
@@ -276,53 +289,197 @@ def apply_changes(session, changes):
 
 
 # --------------------------------------------------------------------------
+# Step 3: programmatic verification
+# --------------------------------------------------------------------------
+MISSING = "(missing)"
+
+
+def _local(tag):
+    """Strip any namespace prefix: 'nc:ok' -> 'ok'."""
+    return tag.rsplit(":", 1)[-1]
+
+
+def check_rpc_ok(reply_xml):
+    """True only if the rpc-reply contains <ok/> (any prefix); never raises."""
+    try:
+        doc = xmltodict.parse(reply_xml)
+    except Exception:
+        return False
+    if not isinstance(doc, dict) or len(doc) != 1:
+        return False
+    root_tag, body = next(iter(doc.items()))
+    if _local(root_tag) != "rpc-reply" or not isinstance(body, dict):
+        return False  # also covers an empty <rpc-reply/>
+    children = {_local(k) for k in body if not k.startswith("@")}
+    return "ok" in children and "rpc-error" not in children
+
+
+def _safe_interface_map(xml_str):
+    """Map interface name -> interface dict; {} on missing data or bad XML."""
+    try:
+        doc = xmltodict.parse(xml_str, force_list=("interface", "address"))
+    except Exception:
+        return {}
+    reply = doc.get("rpc-reply") if isinstance(doc, dict) else None
+    data = reply.get("data") if isinstance(reply, dict) else None
+    interfaces = data.get("interfaces") if isinstance(data, dict) else None
+    entries = interfaces.get("interface", []) if isinstance(interfaces, dict) else []
+    return {i["name"]: i for i in entries if isinstance(i, dict) and i.get("name")}
+
+
+def _field(iface, *path):
+    """Walk nested keys; return the text value or MISSING. Never raises.
+
+    A list (e.g. several ipv4 addresses) is resolved to its first entry,
+    which is the primary address on IOS-XE.
+    """
+    node = iface
+    for key in path:
+        if isinstance(node, list):
+            node = node[0] if node else None
+        if not isinstance(node, dict) or key not in node:
+            return MISSING
+        node = node[key]
+    if isinstance(node, dict):  # element with attributes -> '#text'
+        node = node.get("#text")
+    return MISSING if node is None else str(node)
+
+
+def _check(name, expected, actual):
+    return {"name": name, "expected": expected, "actual": actual,
+            "passed": actual != MISSING and actual == expected}
+
+
+def verify_changes(before_xml, after_xml, reply_xml, changes):
+    """Compare the post-change config with the operator's inputs.
+
+    Returns {"checks": [ {name, expected, actual, passed}, ... ], "all_passed": bool}.
+    """
+    before = _safe_interface_map(before_xml)
+    after = _safe_interface_map(after_xml)
+    gi1_after = after.get(TARGET_IFACE)
+    lo99 = after.get("Loopback99")
+    lo100 = after.get("Loopback100")
+
+    ok = check_rpc_ok(reply_xml)
+    checks = [
+        {"name": "NETCONF reply contains <ok/>", "expected": "<ok/>",
+         "actual": "<ok/>" if ok else "no <ok/> (error or unexpected reply)", "passed": ok},
+        _check(f"{TARGET_IFACE} description", changes["desc_1"], _field(gi1_after, "description")),
+        _check("Loopback99 IPv4 address", changes["lo99_ip"], _field(lo99, "ipv4", "address", "ip")),
+        _check("Loopback99 netmask", changes["lo99_mask"], _field(lo99, "ipv4", "address", "netmask")),
+        _check("Loopback100 enabled", "true", _field(lo100, "enabled")),
+        _check("Loopback100 description", changes["lo100_desc"], _field(lo100, "description")),
+    ]
+
+    # g. Target interface IP / mask / enabled must be identical to BEFORE.
+    def _state(iface):
+        values = [_field(iface, "ipv4", "address", "ip"),
+                  _field(iface, "ipv4", "address", "netmask"),
+                  _field(iface, "enabled")]
+        return MISSING if MISSING in values else f"{values[0]} / {values[1]}, enabled={values[2]}"
+
+    checks.append(_check(f"{TARGET_IFACE} IP, mask and enabled unchanged",
+                         _state(before.get(TARGET_IFACE)), _state(gi1_after)))
+
+    return {"checks": checks, "all_passed": all(c["passed"] for c in checks)}
+
+
+def print_verification(result):
+    """Print one [ PASS ] / [ FAIL ] line per check plus a summary block."""
+    checks = result["checks"]
+    print()
+    for c in checks:
+        if c["passed"]:
+            print(f"  [ PASS ] {c['name']}")
+        else:
+            print(f"  [ FAIL ] {c['name']}")
+            print(f"           expected: {c['expected']}")
+            print(f"           actual:   {c['actual']}")
+
+    total = len(checks)
+    failed = sum(not c["passed"] for c in checks)
+    print()
+    print("  " + "=" * (WIDTH - 4))
+    if failed == 0:
+        print(f"  [ PASS ] ALL CHECKS PASSED ({total}/{total})")
+    else:
+        print(f"  [ FAIL ] {failed} of {total} CHECKS FAILED")
+    print("  " + "=" * (WIDTH - 4))
+
+
+# --------------------------------------------------------------------------
 # Workflow
 # --------------------------------------------------------------------------
 def _not_implemented():
     print("  [not implemented yet]")
 
 
+def _post_push_note(verified):
+    if verified:
+        return "The Step 2 changes were already applied to the router (and verified)."
+    return ("The Step 2 push succeeded (router changes were already applied), "
+            "but verification could not be completed.")
+
+
 @handle_errors
 def run_workflow():
     """Run the 5-step workflow over ONE NETCONF session."""
-    with netconf_manager.connect_device() as session:
-        # Step 1: pre-state capture (kept for Step 3 verification)
-        print_step(1, "Show running-config BEFORE changes")
-        before_xml = capture_config(session)
-        print_running_config("BEFORE", before_xml)
+    pushed = verified = False
+    try:
+        with netconf_manager.connect_device() as session:
+            # Step 1: pre-state capture (kept for Step 3 verification)
+            print_step(1, "Show running-config BEFORE changes")
+            before_xml = capture_config(session)
+            print_running_config("BEFORE", before_xml)
 
-        # Step 2: collect inputs, confirm, apply the 3 agreed changes
-        print_step(2, "Apply configuration changes")
-        changes = collect_changes()
-        print_change_plan(changes)
-        if not confirm_push():
-            print("\n  Cancelled. Nothing was changed.")
-            return None
-        try:
-            reply_xml = apply_changes(session, changes)
-        except Exception as e:
-            e.workflow_note = "Step 2 failed: Steps 3, 4 and 5 were NOT run."
-            raise
-        print("\n  RPC reply:")
-        print(reply_xml)
+            # Step 2: collect inputs, confirm, apply the 3 agreed changes
+            print_step(2, "Apply configuration changes")
+            changes = collect_changes()
+            print_change_plan(changes)
+            if not confirm_push():
+                print("\n  Cancelled. Nothing was changed.")
+                return None
+            try:
+                reply_xml = apply_changes(session, changes)
+            except KeyboardInterrupt as e:
+                e.workflow_note = ("Interrupted during the push: the router may or may not "
+                                   "have applied the changes. Check with menu option 2.")
+                raise
+            except Exception as e:
+                e.workflow_note = "Step 2 failed: Steps 3, 4 and 5 were NOT run."
+                raise
+            pushed = True
+            print("\n  RPC reply:")
+            print(reply_xml)
 
-        # Step 3: verify <ok/> in reply_xml, then re-fetch and compare to
-        # `changes` -> [ PASS ] / [ FAIL ]
-        print_step(3, "Verify changes")
+            # Step 3: ONE re-fetch, shared with Step 4
+            print_step(3, "Verify changes")
+            after_xml = capture_config(session)
+            verification = verify_changes(before_xml, after_xml, reply_xml, changes)
+            print_verification(verification)
+            verified = True
+
+            # Step 4: show the same after_xml (no second fetch); runs even on FAIL
+            print_step(4, "Show running-config AFTER changes")
+            print_running_config("AFTER", after_xml)
+
+        # Step 5: Webex notification (guarded webex_notifier import goes here;
+        # runs after the session is closed so a Webex failure can't affect it)
+        print_step(5, "Send Webex notification")
         _not_implemented()
+    except BaseException as e:
+        if pushed and not getattr(e, "workflow_note", None):
+            e.workflow_note = _post_push_note(verified)
+        raise
 
-        # Step 4: post-state capture:
-        #   after_xml = capture_config(session)
-        #   print_running_config("AFTER", after_xml)
-        print_step(4, "Show running-config AFTER changes")
-        _not_implemented()
-
-    # Step 5: Webex notification (guarded webex_notifier import goes here;
-    # runs after the session is closed so a Webex failure can't affect it)
-    print_step(5, "Send Webex notification")
-    _not_implemented()
-
-    return {"before_xml": before_xml, "changes": changes, "reply_xml": reply_xml}
+    return {
+        "before_xml": before_xml,
+        "after_xml": after_xml,
+        "changes": changes,
+        "reply_xml": reply_xml,
+        "verification": verification,
+    }
 
 
 @handle_errors
