@@ -150,29 +150,39 @@ def prompt_netmask(label, default):
 # --------------------------------------------------------------------------
 # Error handling
 # --------------------------------------------------------------------------
+def describe_error(e):
+    """Return a short, operator-friendly description of an exception."""
+    if isinstance(e, ValueError):
+        return f"Configuration problem: {e}"
+    if isinstance(e, AuthenticationError):
+        return "Authentication failed: check ROUTER_USER / ROUTER_PASS in .env."
+    if isinstance(e, SSHError):
+        return f"SSH/NETCONF session failed: {e}"
+    if isinstance(e, RPCError):
+        return f"Router rejected the RPC: {getattr(e, 'message', None) or e}"
+    if isinstance(e, (socket.timeout, TimeoutError)):  # before OSError (subclass)
+        return "Connection timed out: check ROUTER_HOST / ROUTER_PORT and reachability."
+    if isinstance(e, OSError):
+        return f"Network/socket error: {e}"
+    return f"Unexpected {type(e).__name__}: {e}"
+
+
 def handle_errors(func):
     """Turn NETCONF / config errors into a short message instead of a traceback.
 
+    If the exception carries a 'workflow_note' attribute (set by the workflow
+    to say which steps were skipped), it is printed after the error.
     Returns the wrapped function's result, or None if an error was handled.
     """
     @functools.wraps(func)
     def wrapper(*args, **kwargs):
         try:
             return func(*args, **kwargs)
-        except ValueError as e:
-            print(f"\n  [ERROR] Configuration problem: {e}")
-        except AuthenticationError:
-            print("\n  [ERROR] Authentication failed: check ROUTER_USER / ROUTER_PASS in .env.")
-        except SSHError as e:
-            print(f"\n  [ERROR] SSH/NETCONF session failed: {e}")
-        except RPCError as e:
-            print(f"\n  [ERROR] Router rejected the RPC: {getattr(e, 'message', None) or e}")
-        except (socket.timeout, TimeoutError):
-            print("\n  [ERROR] Connection timed out: check ROUTER_HOST / ROUTER_PORT and reachability.")
-        except OSError as e:
-            print(f"\n  [ERROR] Network/socket error: {e}")
-        except Exception as e:  # last resort: never show a raw stack trace
-            print(f"\n  [ERROR] Unexpected {type(e).__name__}: {e}")
+        except Exception as e:  # never show a raw stack trace
+            print(f"\n  [ERROR] {describe_error(e)}")
+            note = getattr(e, "workflow_note", None)
+            if note:
+                print(f"  [ABORTED] {note}")
         return None
     return wrapper
 
@@ -216,6 +226,56 @@ def print_running_config(title, xml_str):
 
 
 # --------------------------------------------------------------------------
+# Step 2: collect inputs, show plan, confirm, apply
+# --------------------------------------------------------------------------
+def collect_changes():
+    """Prompt for the 4 change inputs and return them as a dict."""
+    print("\n  Enter the change values (press Enter to accept the default).")
+    return {
+        "desc_1": prompt_nonempty(f"New {TARGET_IFACE} description", DEFAULT_DESC_1),
+        "lo99_ip": prompt_ipv4("Loopback99 IPv4 address", DEFAULT_LO99_IP),
+        "lo99_mask": prompt_netmask("Loopback99 netmask", DEFAULT_LO99_MASK),
+        "lo100_desc": prompt_nonempty("Loopback100 description", DEFAULT_LO100_DESC),
+    }
+
+
+def print_change_plan(changes):
+    """Print exactly what will be pushed, and what will NOT be touched."""
+    rows = [
+        (TARGET_IFACE, "description", changes["desc_1"]),
+        ("Loopback99", "ipv4 address", f"{changes['lo99_ip']} / {changes['lo99_mask']}"),
+        ("Loopback99", "enabled", "true (created if missing)"),
+        ("Loopback100", "description", changes["lo100_desc"]),
+        ("Loopback100", "enabled", "true"),
+    ]
+    print("\n  CHANGE PLAN (running-config, ietf-interfaces / ietf-ip)")
+    print(f"  {'Interface':<18}{'Field':<15}New value")
+    print(f"  {'-' * 18}{'-' * 15}{'-' * 33}")
+    for iface, field, value in rows:
+        print(f"  {iface:<18}{field:<15}{value}")
+    print(f"\n  NOTE: {TARGET_IFACE} IP address and enabled state are NOT touched;")
+    print("        only its description changes.")
+
+
+def confirm_push():
+    """Ask for confirmation; True only for 'y' / 'yes' (default No)."""
+    answer = input("\n  Push these changes to the router? [y/N]: ").strip().lower()
+    return answer in ("y", "yes")
+
+
+def apply_changes(session, changes):
+    """Push the 3 agreed changes on the open session; return the raw reply XML."""
+    return netconf_manager.apply_config_changes(
+        target_iface=TARGET_IFACE,
+        desc_1=changes["desc_1"],
+        lo99_ip=changes["lo99_ip"],
+        lo99_mask=changes["lo99_mask"],
+        lo100_desc=changes["lo100_desc"],
+        session=session,
+    )
+
+
+# --------------------------------------------------------------------------
 # Workflow
 # --------------------------------------------------------------------------
 def _not_implemented():
@@ -231,11 +291,23 @@ def run_workflow():
         before_xml = capture_config(session)
         print_running_config("BEFORE", before_xml)
 
-        # Step 2: apply the 3 agreed changes (target_iface=TARGET_IFACE)
+        # Step 2: collect inputs, confirm, apply the 3 agreed changes
         print_step(2, "Apply configuration changes")
-        _not_implemented()
+        changes = collect_changes()
+        print_change_plan(changes)
+        if not confirm_push():
+            print("\n  Cancelled. Nothing was changed.")
+            return None
+        try:
+            reply_xml = apply_changes(session, changes)
+        except Exception as e:
+            e.workflow_note = "Step 2 failed: Steps 3, 4 and 5 were NOT run."
+            raise
+        print("\n  RPC reply:")
+        print(reply_xml)
 
-        # Step 3: verify <ok/> and parsed values -> [ PASS ] / [ FAIL ]
+        # Step 3: verify <ok/> in reply_xml, then re-fetch and compare to
+        # `changes` -> [ PASS ] / [ FAIL ]
         print_step(3, "Verify changes")
         _not_implemented()
 
@@ -250,7 +322,7 @@ def run_workflow():
     print_step(5, "Send Webex notification")
     _not_implemented()
 
-    return before_xml
+    return {"before_xml": before_xml, "changes": changes, "reply_xml": reply_xml}
 
 
 @handle_errors
