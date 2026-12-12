@@ -12,6 +12,7 @@ router over NETCONF (via netconf_manager):
 SCAFFOLD ONLY: the workflow steps are stubs for now.
 """
 import functools
+import os
 import re
 import socket
 from datetime import datetime
@@ -22,13 +23,9 @@ from ncclient.transport.errors import AuthenticationError, SSHError
 
 import netconf_manager
 
-# webex_notifier.py (owned by Remiel) does not exist yet. Import it lazily and
-# guarded inside the Step 5 function, NOT here, so main.py still runs without it:
-#
-#     try:
-#         import webex_notifier
-#     except ImportError:
-#         ...report "Webex notifier not available" and skip Step 5...
+# webex_notifier.py (owned by Remiel) is imported lazily and guarded inside
+# send_notification(), NOT here, so main.py still runs without it (dry run).
+# main.py never reads WEBEX_TOKEN / WEBEX_ROOM_ID; that is the notifier's job.
 
 
 # --------------------------------------------------------------------------
@@ -409,12 +406,98 @@ def print_verification(result):
 
 
 # --------------------------------------------------------------------------
+# Step 5: Webex summary + guarded dispatch
+# --------------------------------------------------------------------------
+MAX_SUMMARY_BYTES = 7000  # Webex message limit is 7439 bytes
+UNKNOWN_ROUTER = "unknown router"
+
+
+def _ascii(text):
+    """Force plain ASCII (Webex-safe); non-ASCII characters become '?'."""
+    return str(text).encode("ascii", "replace").decode("ascii")
+
+
+def build_summary(changes, verification, router_host):
+    """Build the Webex markdown change report (ASCII, < MAX_SUMMARY_BYTES)."""
+    checks = verification["checks"]
+    total = len(checks)
+    failed = [c["name"] for c in checks if not c["passed"]]
+    if failed:
+        result = f"FAIL ({len(failed)} of {total} checks)"
+    else:
+        result = f"PASS ({total}/{total} checks)"
+
+    lines = [
+        "**L1 SE Network Change Report**",
+        "",
+        f"- **Time:** {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+        f"- **Router:** {router_host or UNKNOWN_ROUTER}",
+        "",
+        "**Changes applied (NETCONF edit-config, running):**",
+        f"- {TARGET_IFACE} description: {changes['desc_1']}",
+        f"- Loopback99 address: {changes['lo99_ip']} / {changes['lo99_mask']}",
+        f"- Loopback100 description: {changes['lo100_desc']}, enabled=true",
+        "",
+        f"**Verification:** {result}",
+    ]
+    # check names contain '<ok/>': code spans stop Webex treating it as HTML
+    lines += [f"- Failed: `{name}`" for name in failed]
+
+    summary = _ascii("\n".join(lines))
+    if len(summary) > MAX_SUMMARY_BYTES:  # ASCII: 1 char == 1 byte
+        summary = summary[:MAX_SUMMARY_BYTES - 15] + "\n...(truncated)"
+    return summary
+
+
+def _short_repr(value, limit=200):
+    text = repr(value)
+    return text if len(text) <= limit else text[:limit] + "..."
+
+
+def send_notification(summary):
+    """Send the summary via webex_notifier (guarded). Never raises.
+
+    Returns {"status": "sent" | "failed" | "dry_run", "detail": str}.
+    """
+    try:
+        import webex_notifier
+    except ImportError:
+        webex_notifier = None
+    except Exception as e:  # the module exists but fails while loading
+        reason = f"could not load webex_notifier: {type(e).__name__}: {e}"
+        print(f"\n  [ FAILED ] Webex notification not delivered: {reason}")
+        return {"status": "failed", "detail": reason}
+
+    send = getattr(webex_notifier, "send_webex_notification", None)
+    if not callable(send):
+        print("\n  [ DRY RUN ] webex_notifier.py not available. Message was NOT sent. "
+              "It would have said:\n")
+        print(summary)
+        return {"status": "dry_run", "detail": "webex_notifier.send_webex_notification not available"}
+
+    try:
+        result = send(summary)
+    except Exception as e:
+        reason = f"{type(e).__name__}: {e}"
+        print(f"\n  [ FAILED ] Webex notification not delivered: {reason}")
+        return {"status": "failed", "detail": reason}
+
+    if result is False:
+        reason = "send_webex_notification() returned False"
+        print(f"\n  [ FAILED ] Webex notification not delivered: {reason}")
+        return {"status": "failed", "detail": reason}
+
+    print("\n  [ SENT ] Webex notification delivered")
+    detail = ""
+    if result is not None:
+        detail = _short_repr(result)
+        print(f"           notifier returned: {detail}")
+    return {"status": "sent", "detail": detail}
+
+
+# --------------------------------------------------------------------------
 # Workflow
 # --------------------------------------------------------------------------
-def _not_implemented():
-    print("  [not implemented yet]")
-
-
 def _post_push_note(verified):
     if verified:
         return "The Step 2 changes were already applied to the router (and verified)."
@@ -464,10 +547,11 @@ def run_workflow():
             print_step(4, "Show running-config AFTER changes")
             print_running_config("AFTER", after_xml)
 
-        # Step 5: Webex notification (guarded webex_notifier import goes here;
-        # runs after the session is closed so a Webex failure can't affect it)
+        # Step 5: Webex notification, sent on PASS and FAIL alike. Runs after the
+        # session is closed; send_notification() never raises.
         print_step(5, "Send Webex notification")
-        _not_implemented()
+        summary = build_summary(changes, verification, os.getenv("ROUTER_HOST"))
+        notification = send_notification(summary)
     except BaseException as e:
         if pushed and not getattr(e, "workflow_note", None):
             e.workflow_note = _post_push_note(verified)
@@ -479,6 +563,7 @@ def run_workflow():
         "changes": changes,
         "reply_xml": reply_xml,
         "verification": verification,
+        "notification": notification,
     }
 
 
