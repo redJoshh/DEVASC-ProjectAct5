@@ -17,6 +17,7 @@ import re
 import socket
 from datetime import datetime
 
+
 import xmltodict
 from ncclient.operations.rpc import RPCError
 from ncclient.transport.errors import AuthenticationError, SSHError
@@ -31,7 +32,7 @@ import netconf_manager
 # --------------------------------------------------------------------------
 # Constants / safe defaults (mirroring netconf_manager.apply_config_changes)
 # --------------------------------------------------------------------------
-TARGET_IFACE = "GigabitEthernet1"  # team decision; passed explicitly
+TARGET_IFACE = "GigabitEthernet1/0/1"  # Catalyst 9000v physical port
 DEFAULT_DESC_1 = "Updated via L1 SE Automation"  # base text; see default_desc_1()
 DEFAULT_LO99_IP = "10.99.99.1"
 DEFAULT_LO99_MASK = "255.255.255.0"
@@ -370,11 +371,14 @@ def verify_changes(before_xml, after_xml, reply_xml, changes):
     ]
 
     # g. Target interface IP / mask / enabled must be identical to BEFORE.
+    # g. Target interface IP / mask / enabled must be identical to BEFORE.
     def _state(iface):
-        values = [_field(iface, "ipv4", "address", "ip"),
-                  _field(iface, "ipv4", "address", "netmask"),
-                  _field(iface, "enabled")]
-        return MISSING if MISSING in values else f"{values[0]} / {values[1]}, enabled={values[2]}"
+        if iface is None:
+            return MISSING
+        ip = _field(iface, "ipv4", "address", "ip")
+        mask = _field(iface, "ipv4", "address", "netmask")
+        enabled = _field(iface, "enabled")
+        return f"{ip} / {mask}, enabled={enabled}"
 
     checks.append(_check(f"{TARGET_IFACE} IP, mask and enabled unchanged",
                          _state(before.get(TARGET_IFACE)), _state(gi1_after)))

@@ -7,32 +7,42 @@ import os
 import xml.dom.minidom
 from ncclient import manager
 from dotenv import load_dotenv
+import time
+from ncclient.transport.errors import SSHError
 
 load_dotenv()
 
 
-def connect_device():
-    """Open and return an ncclient NETCONF session using .env credentials."""
-    host = os.getenv("ROUTER_HOST")
-    port = int(os.getenv("ROUTER_PORT", 830))
-    username = os.getenv("ROUTER_USER")
-    password = os.getenv("ROUTER_PASS")
+def connect_device(retries=3, delay=3):
+    """Open and return an ncclient NETCONF session with retry for sandbox stability."""
+    host = (os.getenv("ROUTER_HOST") or "").strip()
+    port = int((os.getenv("ROUTER_PORT") or "830").strip())
+    username = (os.getenv("ROUTER_USER") or "").strip()
+    password = (os.getenv("ROUTER_PASS") or "").strip()
 
     if not all([host, username, password]):
         raise ValueError("Missing ROUTER_HOST, ROUTER_USER, or ROUTER_PASS in .env")
 
-    return manager.connect(
-        host=host,
-        port=port,
-        username=username,
-        password=password,
-        hostkey_verify=False,
-        device_params={"name": "iosxe"},
-        allow_agent=False,
-        look_for_keys=False,
-        timeout=30,
-    )
-
+    last_err = None
+    for attempt in range(1, retries + 1):
+        try:
+            return manager.connect(
+                host=host,
+                port=port,
+                username=username,
+                password=password,
+                hostkey_verify=False,
+                device_params={"name": "iosxe"},
+                allow_agent=False,
+                look_for_keys=False,
+                timeout=30,
+            )
+        except SSHError as e:
+            last_err = e
+            if attempt < retries:
+                print(f"  [RETRY {attempt}/{retries}] Sandbox busy, retrying in {delay}s...")
+                time.sleep(delay)
+    raise last_err
 
 def check_yang_capabilities(session=None):
     """Verify the router advertises ietf-interfaces and ietf-ip YANG models."""
@@ -61,7 +71,7 @@ def get_running_config(session=None):
 
 
 def apply_config_changes(
-    target_iface="GigabitEthernet3",
+    target_iface="GigabitEthernet1/0/3",
     desc_1="Updated via L1 SE Automation",
     lo99_name="Loopback99",
     lo99_ip="10.99.99.1",
