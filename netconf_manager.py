@@ -12,7 +12,6 @@ from ncclient.transport.errors import SSHError
 
 load_dotenv()
 
-
 def connect_device(retries=3, delay=3):
     """Open and return an ncclient NETCONF session with retry for sandbox stability."""
     host = (os.getenv("ROUTER_HOST") or "").strip()
@@ -71,7 +70,7 @@ def get_running_config(session=None):
 
 
 def apply_config_changes(
-    target_iface="GigabitEthernet1/0/3",
+    target_iface="GigabitEthernet1",
     desc_1="Updated via L1 SE Automation",
     lo99_name="Loopback99",
     lo99_ip="10.99.99.1",

@@ -32,7 +32,7 @@ import netconf_manager
 # --------------------------------------------------------------------------
 # Constants / safe defaults (mirroring netconf_manager.apply_config_changes)
 # --------------------------------------------------------------------------
-TARGET_IFACE = "GigabitEthernet1/0/1"  # Catalyst 9000v physical port
+TARGET_IFACE = "GigabitEthernet1"  # Catalyst 9000v physical port
 DEFAULT_DESC_1 = "Updated via L1 SE Automation"  # base text; see default_desc_1()
 DEFAULT_LO99_IP = "10.99.99.1"
 DEFAULT_LO99_MASK = "255.255.255.0"
